@@ -1,29 +1,43 @@
 import { useQuery } from '@tanstack/vue-query'
 import { getBlockNumber, getPublicClient, readContracts } from '@wagmi/core/actions'
-import { erc20Abi, type Address } from 'viem'
+import { erc20Abi, type Address, type PublicClient } from 'viem'
 import PWN_CROWDSOURCE_LENDER_VAULT_ABI from '~/assets/abis/v1.5/PWNCrowdsourceLenderVault'
+import PWN_INSTALLMENTS_PRODUCT_ABI from '~/assets/abis/v1.5/PWNInstallmentsProduct'
 import PWN_LOAN_ABI from '~/assets/abis/v1.5/PWNLoan'
 import { wagmiConfig } from '~/config/appkit'
 import { PROPOSAL_CHAIN_ID } from '~/constants/proposalConstants'
-import { getContractEventsInBlockRange } from '~/lib/contract-events'
+import { forgetLoanHistory, readLoanHistory } from '~/lib/loan-history'
 import {
     calculateLenderClaim,
     getLenderClaimExitMode,
+    lenderShareSources,
+    walletTransfers,
     type LenderClaimExitMode,
-    type LenderClaimRepayment,
-    type LenderClaimWithdrawal,
+    type LenderClaimLoan,
 } from '~/lib/lender-claim'
 
 export interface LenderClaimData {
     claimableAssets: bigint
-    cumulativeEntitlement: bigint
     exitMode: LenderClaimExitMode
-    initialUserShares: bigint
     isLoanActive: boolean
     loanStatus: number | null
     totalCollateralAssets: bigint
     userShares: bigint
-    userWithdrawnAssets: bigint
+}
+
+/** The loan as it started. Its rate never changes while it runs. */
+const readLoanTerms = async (client: PublicClient, loanContract: Address, loanId: bigint, startBlock: bigint): Promise<LenderClaimLoan> => {
+    const [created, startTimestamp] = await Promise.all([
+        client.getContractEvents({ abi: PWN_LOAN_ABI, address: loanContract, eventName: 'LOANCreated', args: { loanId }, fromBlock: startBlock, toBlock: startBlock, strict: true }),
+        client.getBlock({ blockNumber: startBlock }).then(block => block.timestamp),
+    ])
+    if (created.length !== 1) throw new Error('The loan did not start at the configured block.')
+    const { product, terms } = created[0]!.args
+    const [[apr], aprDecimals] = await Promise.all([
+        client.readContract({ abi: PWN_INSTALLMENTS_PRODUCT_ABI, address: product, functionName: 'loanData', args: [loanContract, loanId] }),
+        client.readContract({ abi: PWN_INSTALLMENTS_PRODUCT_ABI, address: product, functionName: 'APR_DECIMALS' }),
+    ])
+    return { apr: BigInt(apr), aprDecimals: BigInt(aprDecimals), principal: terms.principal, startTimestamp }
 }
 
 export function useLenderClaim(
@@ -107,14 +121,11 @@ export function useLenderClaim(
             if (loanId === 0n) {
                 return {
                     claimableAssets: onChainMaxWithdraw,
-                    cumulativeEntitlement: onChainMaxWithdraw,
                     exitMode: 'withdraw',
-                    initialUserShares: currentUserShares,
                     isLoanActive: false,
                     loanStatus: null,
                     totalCollateralAssets,
                     userShares: currentUserShares,
-                    userWithdrawnAssets: 0n,
                 }
             }
             if (loanStartBlock === undefined) {
@@ -129,102 +140,69 @@ export function useLenderClaim(
                 blockNumber: currentBlock,
             })
             const exitMode = getLenderClaimExitMode(loanStatus, totalCollateralAssets)
-            const onChainAssetLimit = exitMode === 'withdraw'
-                ? onChainMaxWithdraw
-                : await publicClient.readContract({
-                    abi: PWN_CROWDSOURCE_LENDER_VAULT_ABI,
-                    address: vaultAddress,
-                    functionName: 'convertToAssets',
-                    args: [currentUserShares],
-                    blockNumber: currentBlock,
-                })
+            const atCurrentBlock = { abi: PWN_CROWDSOURCE_LENDER_VAULT_ABI, address: vaultAddress, blockNumber: currentBlock } as const
+            const readLiquidAssets = () => publicClient.readContract({
+                abi: erc20Abi,
+                address: creditAddress,
+                functionName: 'balanceOf',
+                args: [vaultAddress],
+                blockNumber: currentBlock,
+            })
+            const base = { exitMode, isLoanActive: true, loanStatus, totalCollateralAssets, userShares: currentUserShares }
 
-            const [currentLiquidAssets, withdrawalLogs, repaymentLogs] = await Promise.all([
+            // An ended loan's vault pays by shares, so its history no longer matters.
+            if (exitMode !== 'withdraw') {
+                const [sharesValue, currentLiquidAssets] = await Promise.all([
+                    publicClient.readContract({ ...atCurrentBlock, functionName: 'convertToAssets', args: [currentUserShares] }),
+                    readLiquidAssets(),
+                ])
+                return { ...base, claimableAssets: sharesValue < currentLiquidAssets ? sharesValue : currentLiquidAssets }
+            }
+
+            const [loan, loanDetails, currentLiquidAssets, history] = await Promise.all([
+                readLoanTerms(publicClient, loanContract, loanId, loanStartBlock),
                 publicClient.readContract({
-                    abi: erc20Abi,
-                    address: creditAddress,
-                    functionName: 'balanceOf',
-                    args: [vaultAddress],
+                    abi: PWN_LOAN_ABI,
+                    address: loanContract,
+                    functionName: 'getLOAN',
+                    args: [loanId],
                     blockNumber: currentBlock,
                 }),
-                getContractEventsInBlockRange({
-                    fromBlock: loanStartBlock,
-                    toBlock: currentBlock,
-                    query: (fromBlock, toBlock) => publicClient.getContractEvents({
-                        abi: PWN_CROWDSOURCE_LENDER_VAULT_ABI,
-                        address: vaultAddress,
-                        eventName: 'Withdraw',
-                        fromBlock,
-                        toBlock,
-                        strict: true,
-                    }),
-                }),
-                getContractEventsInBlockRange({
-                    fromBlock: loanStartBlock,
-                    toBlock: currentBlock,
-                    query: (fromBlock, toBlock) => publicClient.getContractEvents({
-                        abi: PWN_LOAN_ABI,
-                        address: loanContract,
-                        eventName: 'LOANRepaid',
-                        args: { loanId },
-                        fromBlock,
-                        toBlock,
-                        strict: true,
-                    }),
-                }),
+                readLiquidAssets(),
+                readLoanHistory({ loanContract, loanId, startBlock: loanStartBlock, toBlock: currentBlock, vault: vaultAddress }),
             ])
+            const { repayments, withdrawals } = history
 
-            const withdrawals = withdrawalLogs.flatMap<LenderClaimWithdrawal>((log) => {
-                const { assets, owner: withdrawalOwner, shares } = log.args
-                if (
-                    assets === undefined
-                    || withdrawalOwner === undefined
-                    || shares === undefined
-                    || log.blockNumber === null
-                    || log.logIndex === null
-                ) {
-                    return []
+            try {
+                const transfers = walletTransfers(history.transfers, withdrawals)
+                // Every repayment updates the loan, so the last one has to match it.
+                const lastRepayment = repayments.at(-1) ?? { newPrincipal: loan.principal, timestamp: loan.startTimestamp }
+                if (loanDetails.principal !== lastRepayment.newPrincipal || BigInt(loanDetails.lastUpdateTimestamp) !== lastRepayment.timestamp) {
+                    throw new Error('The repayment history is incomplete.')
                 }
-                return [{
-                    assets,
-                    blockNumber: log.blockNumber,
-                    logIndex: log.logIndex,
-                    owner: withdrawalOwner,
-                    shares,
-                }]
-            })
-            const repayments = repaymentLogs.flatMap<LenderClaimRepayment>((log) => {
-                const { repaymentAmount } = log.args
-                if (repaymentAmount === undefined || log.blockNumber === null || log.logIndex === null) {
-                    return []
-                }
-                return [{
-                    amount: repaymentAmount,
-                    blockNumber: log.blockNumber,
-                    logIndex: log.logIndex,
-                }]
-            })
 
-            const calculation = calculateLenderClaim({
-                currentLiquidAssets,
-                currentTotalShares,
-                currentUserShares,
-                onChainMaxWithdraw: onChainAssetLimit,
-                owner: owner.value,
-                repayments,
-                withdrawals,
-            })
+                const ownerAddress = owner.value
+                const sources = lenderShareSources(ownerAddress, transfers)
+                const sourceShares = await Promise.all(sources.map(wallet => publicClient.readContract({ ...atCurrentBlock, functionName: 'balanceOf', args: [wallet] })))
 
-            return {
-                claimableAssets: calculation.claimableAssets,
-                cumulativeEntitlement: calculation.cumulativeEntitlement,
-                exitMode,
-                initialUserShares: calculation.initialUserShares,
-                isLoanActive: true,
-                loanStatus,
-                totalCollateralAssets,
-                userShares: currentUserShares,
-                userWithdrawnAssets: calculation.userWithdrawnAssets,
+                const { claimableAssets } = calculateLenderClaim({
+                    currentLiquidAssets,
+                    currentShares: new Map([
+                        [ownerAddress.toLowerCase(), currentUserShares],
+                        ...sources.map((wallet, index) => [wallet.toLowerCase(), sourceShares[index]!] as const),
+                    ]),
+                    currentTotalShares,
+                    loan,
+                    onChainMaxWithdraw,
+                    owner: ownerAddress,
+                    repayments,
+                    transfers,
+                    withdrawals,
+                })
+                return { ...base, claimableAssets }
+            } catch (error) {
+                forgetLoanHistory()
+                throw error
             }
         },
     })
