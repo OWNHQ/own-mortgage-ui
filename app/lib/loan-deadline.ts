@@ -12,9 +12,11 @@ type PaymentDeadlineInput = {
     currentTimestamp: bigint
 }
 
+export type LoanDebtInput = Pick<PaymentDeadlineInput, 'principal' | 'pastAccruedInterest' | 'lastUpdateTimestamp' | 'apr' | 'aprDecimals'>
+
 const pow10 = (decimals: bigint) => 10n ** decimals
 
-const accruedInterestAt = (input: PaymentDeadlineInput, timestamp: bigint): bigint => {
+const accruedInterestAt = (input: LoanDebtInput, timestamp: bigint): bigint => {
     if (timestamp < input.lastUpdateTimestamp) return 0n
 
     const elapsed = timestamp - input.lastUpdateTimestamp
@@ -23,7 +25,8 @@ const accruedInterestAt = (input: PaymentDeadlineInput, timestamp: bigint): bigi
     return (input.principal * yearlyApr) / pow10(input.aprDecimals)
 }
 
-const debtAt = (input: PaymentDeadlineInput, timestamp: bigint): bigint => {
+/** The debt at `timestamp` as the contract computes it, assuming no repayment before then. */
+export const loanDebtAt = (input: LoanDebtInput, timestamp: bigint): bigint => {
     return input.principal + input.pastAccruedInterest + accruedInterestAt(input, timestamp)
 }
 
@@ -34,7 +37,7 @@ const defaultDebtLimitAt = (input: PaymentDeadlineInput, timestamp: bigint): big
 }
 
 const isUnsafeAt = (input: PaymentDeadlineInput, timestamp: bigint): boolean => {
-    return debtAt(input, timestamp) > defaultDebtLimitAt(input, timestamp)
+    return loanDebtAt(input, timestamp) > defaultDebtLimitAt(input, timestamp)
 }
 
 const findFirstUnsafeTimestamp = (input: PaymentDeadlineInput, low: bigint, high: bigint): bigint => {

@@ -10,7 +10,7 @@ import { CREDIT_DECIMALS, COLLATERAL_DECIMALS, LOAN_CREATED_BLOCK, PROPOSAL_CHAI
 import Decimal from 'decimal.js'
 import { calculateNextPaymentDeadline } from '~/lib/loan-deadline'
 import { wagmiConfig } from '~/config/appkit'
-import { getTotalLoanRepayments } from '~/lib/loan-repayments'
+import { readLoanHistory } from '~/lib/loan-history'
 
 export default function useLoanStatus() {
     // Read loanId from vault
@@ -81,7 +81,14 @@ export default function useLoanStatus() {
             const publicClient = getPublicClient(wagmiConfig, { chainId: PROPOSAL_CHAIN_ID })
             if (!publicClient) throw new Error('Public client is not available for repayment events.')
 
-            return await getTotalLoanRepayments(publicClient, loanId.value, LOAN_CREATED_BLOCK)
+            const { repayments } = await readLoanHistory({
+                loanContract: PWN_LOAN_ADDRESS,
+                loanId: loanId.value,
+                startBlock: LOAN_CREATED_BLOCK,
+                toBlock: await publicClient.getBlockNumber(),
+                vault: PWN_CROWDSOURCE_LENDER_VAULT_ADDRESS,
+            })
+            return repayments.reduce((total, repayment) => total + repayment.amount, 0n)
         },
         staleTime: 30_000,
         refetchOnWindowFocus: true,
